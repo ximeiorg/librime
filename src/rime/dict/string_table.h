@@ -9,6 +9,7 @@
 #define RIME_STRING_TABLE_H_
 
 #include <cstdint>
+#include <string_view>
 #include <utility>
 #include <marisa.h>
 #include <rime_api.h>
@@ -22,6 +23,13 @@ const StringId kInvalidStringId = (StringId)(-1);
 
 class RIME_DLL StringTable {
  public:
+  // MARISA's mapped format stores 64-bit values, including on 32-bit hosts.
+  static constexpr size_t kImageAlignment = 8;
+
+  static bool IsAligned(const char* ptr) {
+    return (reinterpret_cast<std::uintptr_t>(ptr) % kImageAlignment) == 0;
+  }
+
   StringTable() = default;
   virtual ~StringTable() = default;
   StringTable(const char* ptr, size_t size);
@@ -44,6 +52,10 @@ class RIME_DLL StringTableBuilder : public StringTable {
   void Add(const string& key,
            double weight = 1.0,
            StringId* reference = nullptr);
+  // Reads key immediately; the view does not need to outlive this call.
+  void AddView(std::string_view key,
+               double weight = 1.0,
+               StringId* reference = nullptr);
   void Clear();
   void Build();
   void Dump(char* ptr, size_t size);

@@ -19,14 +19,13 @@
 #include <utility>
 #include <vector>
 #include <deque>
-#define BOOST_BIND_NO_PLACEHOLDERS
 #include <boost/signals2/connection.hpp>
 #include <boost/signals2/signal.hpp>
 #include <boost/unordered_map.hpp>
 #include <boost/unordered_set.hpp>
 
 #ifdef RIME_ENABLE_LOGGING
-#include <glog/logging.h>
+#include "logging.h"
 #else
 #include "no_logging.h"
 #endif  // RIME_ENABLE_LOGGING
@@ -106,6 +105,27 @@ class path : public std::filesystem::path {
   path& operator/=(const std::string& p) { return *this /= path(p); }
   path& operator/=(const char* p) { return *this /= path(p); }
 
+  path stem() const { return path(fs_path::stem()); }
+  path filename() const { return path(fs_path::filename()); }
+  path extension() const { return path(fs_path::extension()); }
+  // return UTF-8 encoded std::string
+  std::string to_utf8_string() const {
+#if __cplusplus >= 202002L
+    const auto u8s = this->u8string();
+    return std::string(u8s.begin(), u8s.end());
+#else
+    return this->u8string();
+#endif
+  }
+  // return UTF-8 encoded std::string of generic format
+  std::string generic_to_utf8_string() const {
+#if __cplusplus >= 202002L
+    const auto u8s = this->generic_u8string();
+    return std::string(u8s.begin(), u8s.end());
+#else
+    return this->generic_u8string();
+#endif
+  }
   friend path operator/(const path& lhs, const path& rhs) {
     return path(lhs) /= rhs;
   }
@@ -130,7 +150,7 @@ class path : public std::filesystem::path {
   }
 #ifdef RIME_ENABLE_LOGGING
   friend std::ostream& operator<<(std::ostream& os, const path& p) {
-    return os << p.u8string();
+    return os << p.to_utf8_string();
   }
 #endif
 };

@@ -5,14 +5,38 @@
 // 2014-07-04 GONG Chen <chen.sst@gmail.com>
 //
 
+#include <cstdint>
+#include <istream>
 #include <sstream>
+#include <streambuf>
+#include <marisa/iostream.h>
 #include <rime/common.h>
 #include <rime/dict/string_table.h>
+
+namespace {
+
+class ImageStreamBuf : public std::streambuf {
+ public:
+  ImageStreamBuf(const char* ptr, size_t size) {
+    char* begin = const_cast<char*>(ptr);
+    setg(begin, begin, begin + size);
+  }
+};
+
+}  // namespace
 
 namespace rime {
 
 StringTable::StringTable(const char* ptr, size_t size) {
-  trie_.map(ptr, size);
+  if (IsAligned(ptr)) {
+    trie_.map(ptr, size);
+  } else {
+    // Older files may place the MARISA image at an unaligned byte offset.
+    // Deserialize into MARISA-owned aligned storage to avoid UB / SIGBUS.
+    ImageStreamBuf buffer(ptr, size);
+    std::istream stream(&buffer);
+    marisa::read(stream, &trie_);
+  }
 }
 
 bool StringTable::HasKey(const string& key) {
@@ -73,7 +97,13 @@ size_t StringTable::BinarySize() const {
 void StringTableBuilder::Add(const string& key,
                              double weight,
                              StringId* reference) {
-  keys_.push_back(key.c_str(), key.length(), (float)weight);
+  AddView(std::string_view(key), weight, reference);
+}
+
+void StringTableBuilder::AddView(std::string_view key,
+                                 double weight,
+                                 StringId* reference) {
+  keys_.push_back(key.empty() ? "" : key.data(), key.size(), (float)weight);
   references_.push_back(reference);
 }
 
