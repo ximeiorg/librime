@@ -25,6 +25,10 @@
 
 namespace rime {
 
+// 已衰减到该权重以下的历史词不再进候选（与 DFS 路径保持一致）
+// Corresponds to log2(1/T)*200*ln(2) ticks.
+constexpr double kDiscardThreshold = 1e-200;
+
 // 查询计数（诊断用）
 thread_local UserDictionary::LookupStats g_lookup_stats;
 
@@ -451,6 +455,10 @@ void UserDictionary::RecruitCacheEntry(const CacheEntry& entry,
   double dee = entry.dee;
   if (entry.tick < present_tick)
     dee = algo::formula_d(0, (double)present_tick, dee, (double)entry.tick);
+  // tick==0 是导入/自定义词，不参与衰减，永不丢弃；其余衰减到阈值以下则丢弃，
+  // 否则缓存路径会比 DFS 路径多出陈旧候选
+  if (entry.tick != 0 && dee <= kDiscardThreshold)
+    return;
   double weight = algo::formula_p(0, (double)entry.commits / present_tick,
                                   (double)present_tick, dee);
   e->weight = log(weight > 0 ? weight : DBL_EPSILON) + credibility;
@@ -1003,9 +1011,6 @@ bool UserDictionary::TranslateCodeToString(const Code& code, string* result) {
   }
   return true;
 }
-
-// Corresponds to log2(1/T)*200*ln(2) ticks.
-constexpr double kDiscardThreshold = 1e-200;
 
 an<DictEntry> UserDictionary::CreateDictEntry(const string& key,
                                               const string& value,
