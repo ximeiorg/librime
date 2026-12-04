@@ -99,7 +99,6 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   };
   static LookupStats TakeLookupStats();
 
-
   const string& name() const { return name_; }
   TickCount tick() const { return tick_; }
 

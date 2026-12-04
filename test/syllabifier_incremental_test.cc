@@ -16,9 +16,8 @@ using namespace rime;
 
 namespace {
 
-const char* kSyllables[] = {"a",     "an",   "cha",  "chan", "chang",
-                            "gan",   "han",  "hang", "na",   "tu",
-                            "tuan"};
+const char* kSyllables[] = {"a",   "an",   "cha", "chan", "chang", "gan",
+                            "han", "hang", "na",  "tu",   "tuan"};
 
 string T9Key(const string& syl) {
   string k;
@@ -61,8 +60,7 @@ class SyllabifierIncrementalTest : public ::testing::Test {
 bool SpellingPropsEqual(const EdgeProperties& a, const EdgeProperties& b) {
   return a.type == b.type && a.end_pos == b.end_pos &&
          fabs(a.credibility - b.credibility) < 1e-9 &&
-         a.is_correction == b.is_correction &&
-         a.tips == b.tips &&
+         a.is_correction == b.is_correction && a.tips == b.tips &&
          a.ambiguous_source_positions == b.ambiguous_source_positions;
 }
 
@@ -72,8 +70,7 @@ void ExpectGraphsEqual(const SyllableGraph& inc, const SyllableGraph& full) {
   ASSERT_EQ(full.vertices.size(), inc.vertices.size());
   for (const auto& v : full.vertices) {
     auto it = inc.vertices.find(v.first);
-    ASSERT_FALSE(it == inc.vertices.end())
-        << "missing vertex " << v.first;
+    ASSERT_FALSE(it == inc.vertices.end()) << "missing vertex " << v.first;
     EXPECT_EQ(v.second, it->second) << "vertex " << v.first;
   }
   ASSERT_EQ(full.edges.size(), inc.edges.size());
@@ -92,8 +89,8 @@ void ExpectGraphsEqual(const SyllableGraph& inc, const SyllableGraph& full) {
             << "missing syllable " << sp.first << " on edge [" << sv.first
             << ", " << ev.first << ")";
         EXPECT_TRUE(SpellingPropsEqual(sit->second, sp.second))
-            << "spelling props differ on edge [" << sv.first << ", "
-            << ev.first << ")";
+            << "spelling props differ on edge [" << sv.first << ", " << ev.first
+            << ")";
       }
     }
   }

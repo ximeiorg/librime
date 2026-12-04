@@ -372,9 +372,7 @@ map<int, an<DictEntryCollector>> Dictionary::LookupAll(
     min_start_pos = min_end_pos > kReach ? min_end_pos - kReach : 0;
     if (min_start_pos != 0) {
       starts.erase(std::remove_if(starts.begin(), starts.end(),
-                                  [&](size_t s) {
-                                    return s < min_start_pos;
-                                  }),
+                                  [&](size_t s) { return s < min_start_pos; }),
                    starts.end());
     }
   }

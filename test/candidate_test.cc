@@ -18,8 +18,11 @@ class DecoratedCandidate : public SimpleCandidate {
  public:
   DecoratedCandidate(an<Candidate> item, const string& preedit)
       : SimpleCandidate(item->type() + "'deco",
-                        item->start(), item->end(),
-                        item->text(), item->comment(), preedit),
+                        item->start(),
+                        item->end(),
+                        item->text(),
+                        item->comment(),
+                        preedit),
         item_(item) {}
 
   an<Candidate> genuine() const override { return item_; }

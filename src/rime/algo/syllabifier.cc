@@ -363,8 +363,8 @@ bool Syllabifier::TryExtendSyllableGraph(const string& input,
       cache->strict_spelling != strict_spelling_)
     return false;
 
-  DLOG(INFO) << "T9 syllable graph incremental: '" << cache->input
-             << "' -> '" << input << "'";
+  DLOG(INFO) << "T9 syllable graph incremental: '" << cache->input << "' -> '"
+             << input << "'";
   // 复用 BFS 段输出的缓存图；indices 为空，扩展结束后重建。
   *graph = cache->graph;
   VertexQueue queue;

@@ -39,9 +39,9 @@ namespace rime {
 
 // 增量命中/回退诊断日志直出 logcat
 #if defined(__ANDROID__)
-#define T9_INC_LOG(fmt, ...)                                         \
-  __android_log_print(ANDROID_LOG_INFO, "RimePerf", "[T9Inc] " fmt,   \
-                      ##__VA_ARGS__)
+#define T9_INC_LOG(fmt, ...)                        \
+  __android_log_print(ANDROID_LOG_INFO, "RimePerf", \
+                      "[T9Inc] " fmt, ##__VA_ARGS__)
 // 作用域分解计时：析构时输出耗时，用于增量路径的瓶颈归因（只测不控）
 struct T9IncTimer {
   const char* name;
@@ -57,8 +57,12 @@ struct T9IncTimer {
   }
 };
 #else
-#define T9_INC_LOG(fmt, ...) do { } while (0)
-struct T9IncTimer { explicit T9IncTimer(const char*) {} };
+#define T9_INC_LOG(fmt, ...) \
+  do {                       \
+  } while (0)
+struct T9IncTimer {
+  explicit T9IncTimer(const char*) {}
+};
 #endif
 
 namespace {
@@ -514,9 +518,8 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
 
   {
     T9IncTimer pos0_timer("stage-eval-pos0");
-    phrase_ =
-        dict->Lookup(syllable_graph, 0, &translator_->blacklist(),
-                     predict_word);
+    phrase_ = dict->Lookup(syllable_graph, 0, &translator_->blacklist(),
+                           predict_word);
     if (user_dict) {
       const size_t kUnlimitedDepth = 0;
       const size_t kNumSyllablesToPredictWord = 4;
@@ -806,8 +809,7 @@ bool ScriptTranslator::TryBeginIncremental(const string& input,
       miss = "epoch";
     } else if (!dict_ || !dict_->prism() ||
                inc->dict_checksum != dict_->prism()->dict_file_checksum() ||
-               inc->schema_checksum !=
-                   dict_->prism()->schema_file_checksum()) {
+               inc->schema_checksum != dict_->prism()->schema_file_checksum()) {
       miss = "prism";
     } else if (user_dict &&
                (uint64_t)user_dict->tick() != inc->user_dict_tick) {
@@ -842,12 +844,10 @@ void ScriptTranslator::CommitIncremental(const string& input,
   inc->composition_epoch =
       engine_ ? engine_->context()->composition_epoch() : 0;
   inc->user_dict_tick = user_dict ? (uint64_t)user_dict->tick() : 0;
-  inc->dict_checksum = dict_ && dict_->prism()
-                           ? dict_->prism()->dict_file_checksum()
-                           : 0;
-  inc->schema_checksum = dict_ && dict_->prism()
-                             ? dict_->prism()->schema_file_checksum()
-                             : 0;
+  inc->dict_checksum =
+      dict_ && dict_->prism() ? dict_->prism()->dict_file_checksum() : 0;
+  inc->schema_checksum =
+      dict_ && dict_->prism() ? dict_->prism()->schema_file_checksum() : 0;
   inc->preceding_text = preceding_text;
   inc->has_graph = cacheable;
   if (!cacheable)
@@ -870,8 +870,8 @@ an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
   const bool cacheable = !has_completion_edge(syllable_graph);
 
   if (use_incremental) {
-    DLOG(INFO) << "T9 incremental MakeSentence: " << old_interpreted
-               << " -> " << interpreted;
+    DLOG(INFO) << "T9 incremental MakeSentence: " << old_interpreted << " -> "
+               << interpreted;
     // 只查新桶（end > old_interpreted），追加进缓存的 WordGraph；
     // 旧桶（含未满的桶）由缓存复用，其内容与全量重跑一致。
     EnrollIncrementalBuckets(dict, user_dict, old_interpreted);
@@ -899,8 +899,8 @@ an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
   an<Sentence> sentence;
   if (inc) {
     if (cacheable) {
-      sentence = poet_->MakeSentence(graph, interpreted, preceding,
-                                     &inc->lattice);
+      sentence =
+          poet_->MakeSentence(graph, interpreted, preceding, &inc->lattice);
       inc->graph = std::move(graph);
     } else {
       sentence = poet_->MakeSentence(graph, interpreted, preceding);
@@ -939,9 +939,9 @@ deque<an<Sentence>> ScriptTranslation::MakeSentences(
     // 的增量 + 窗口剪枝覆盖，与 MakeSentence 共享同一套缓存。
     EnrollIncrementalBuckets(dict, user_dict, old_interpreted);
     T9IncTimer t("stage-inc-poet-multi");
-    auto sentences = poet_->MakeSentences(
-        inc->graph, interpreted, preceding,
-        max_sentences_, sentence_cutoff_threshold_);
+    auto sentences =
+        poet_->MakeSentences(inc->graph, interpreted, preceding, max_sentences_,
+                             sentence_cutoff_threshold_);
     for (auto& sentence : sentences) {
       sentence->Offset(start_);
       sentence->set_syllabifier(syllabifier_);
@@ -957,9 +957,9 @@ deque<an<Sentence>> ScriptTranslation::MakeSentences(
   if (inc)
     translator_->CommitIncremental(input, interpreted, user_dict, preceding,
                                    cacheable);
-  auto sentences = poet_->MakeSentences(
-      inc && cacheable ? inc->graph : graph, interpreted, preceding,
-      max_sentences_, sentence_cutoff_threshold_);
+  auto sentences = poet_->MakeSentences(inc && cacheable ? inc->graph : graph,
+                                        interpreted, preceding, max_sentences_,
+                                        sentence_cutoff_threshold_);
   for (auto& sentence : sentences) {
     sentence->Offset(start_);
     sentence->set_syllabifier(syllabifier_);
@@ -973,10 +973,9 @@ deque<an<Sentence>> ScriptTranslation::MakeSentences(
 // kMaxSyllablesForUserPhraseQuery 个音节，更远的 start 不可能产生
 // end > old_interpreted 的桶；dict 的 LookupAll 同理按
 // max_span × kIndexCodeMaxLength 剪枝。
-void ScriptTranslation::EnrollIncrementalBuckets(
-    Dictionary* dict,
-    UserDictionary* user_dict,
-    size_t old_interpreted) {
+void ScriptTranslation::EnrollIncrementalBuckets(Dictionary* dict,
+                                                 UserDictionary* user_dict,
+                                                 size_t old_interpreted) {
   const int kMaxSyllablesForUserPhraseQuery = 5;
   const auto& syllable_graph = syllabifier_->syllable_graph();
   auto* inc = translator_->incremental_state();
@@ -1016,16 +1015,15 @@ void ScriptTranslation::EnrollIncrementalBuckets(
       ++queried;
       EnrollEntries(inc->graph[x.first],
                     user_dict->Lookup(syllable_graph, x.first,
-                                      kMaxSyllablesForUserPhraseQuery, 0,
-                                      0.0, min_end_pos));
+                                      kMaxSyllablesForUserPhraseQuery, 0, 0.0,
+                                      min_end_pos));
     }
     T9_INC_LOG("userdict-starts: queried=%zu skipped=%zu", queried, skipped);
   }
   {
     auto stats = UserDictionary::TakeLookupStats();
-    T9_INC_LOG(
-        "userdict-inc: lookups=%zu probes=%zu visited=%zu entries=%zu",
-        stats.lookups, stats.probes, stats.visited, stats.entries);
+    T9_INC_LOG("userdict-inc: lookups=%zu probes=%zu visited=%zu entries=%zu",
+               stats.lookups, stats.probes, stats.visited, stats.entries);
   }
   {
     T9IncTimer t("stage-inc-dict-lookupall");
@@ -1033,9 +1031,9 @@ void ScriptTranslation::EnrollIncrementalBuckets(
     starts.reserve(syllable_graph.edges.size());
     for (const auto& x : syllable_graph.edges)
       starts.push_back(x.first);
-    auto sys_buckets = dict->LookupAll(syllable_graph, starts,
-                                       &translator_->blacklist(), false,
-                                       old_interpreted + 1);
+    auto sys_buckets =
+        dict->LookupAll(syllable_graph, starts, &translator_->blacklist(),
+                        false, old_interpreted + 1);
     for (auto& kv : sys_buckets)
       EnrollEntries(inc->graph[kv.first], kv.second);
   }

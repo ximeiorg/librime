@@ -35,11 +35,11 @@ struct ScriptIncrementalState {
   uint64_t user_dict_tick = 0;     // 上次合成时的用户词典版本
   uint32_t dict_checksum = 0;      // prism 指纹，防词典重部署后误用
   uint32_t schema_checksum = 0;
-  string preceding_text;           // 上次 GetPrecedingText(0) 结果
-  WordGraph graph;                 // 桶缓存（旧桶复用，新桶追加）
-  an<Poet::Lattice> lattice;       // Poet 前向搜索状态
+  string preceding_text;              // 上次 GetPrecedingText(0) 结果
+  WordGraph graph;                    // 桶缓存（旧桶复用，新桶追加）
+  an<Poet::Lattice> lattice;          // Poet 前向搜索状态
   SyllableGraphCache syllable_cache;  // 音节图增量缓存（syllabifier 持有）
-  bool has_graph = false;          // graph/lattice 与上述指纹配套有效
+  bool has_graph = false;             // graph/lattice 与上述指纹配套有效
 };
 
 class ScriptTranslator : public Translator,

@@ -58,8 +58,8 @@ static void RunEquivalenceScenario(unsigned seed, size_t max_len) {
   WordGraph ginc, gfull;
   an<Poet::Lattice> lattice;
   // 预先固化桶内容序列：增量图与全量图使用相同序列
-  std::vector<std::map<std::pair<int, int>, DictEntryList>> buckets(
-      max_len + 1);
+  std::vector<std::map<std::pair<int, int>, DictEntryList>> buckets(max_len +
+                                                                    1);
   for (size_t len = 2; len <= max_len; ++len) {
     std::mt19937 gen(seed + len);
     for (size_t start = 0; start + 1 <= len - 1 && start < len; ++start) {
@@ -67,8 +67,8 @@ static void RunEquivalenceScenario(unsigned seed, size_t max_len) {
       DictEntryList entries;
       for (int i = 0, n = count(gen); i < n; ++i) {
         auto entry = New<DictEntry>();
-        entry->text = "w" + std::to_string(start) + "_" +
-                      std::to_string(len) + "_" + std::to_string(i);
+        entry->text = "w" + std::to_string(start) + "_" + std::to_string(len) +
+                      "_" + std::to_string(i);
         std::uniform_real_distribution<double> weight(-8.0, -1.0);
         entry->weight = weight(gen);
         entries.push_back(entry);

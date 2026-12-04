@@ -202,8 +202,8 @@ void Poet::ExpandEdges(StateMap<Strategy>& states,
                        bool exclude_single_word,
                        const string& preceding_text) {
   const auto& source_state = states[start_pos];
-  const auto update = [this, &states, start_pos, rear_end_pos,
-                       &preceding_text, min_end_pos, exclude_single_word,
+  const auto update = [this, &states, start_pos, rear_end_pos, &preceding_text,
+                       min_end_pos, exclude_single_word,
                        &edges](const Line& candidate) {
     for (const auto& ev : edges) {
       size_t end_pos = ev.first;

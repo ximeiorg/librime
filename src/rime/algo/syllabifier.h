@@ -55,10 +55,10 @@ struct SyllableGraph {
 // 必须由调用方（ScriptTranslator，每 session 一个）持有并传入，
 // 禁止做成全局静态：不同 session/engine 的 prism 与选项不同，会互相污染。
 struct SyllableGraphCache {
-  string input;   // 缓存图对应的完整输入串
-  size_t farthest = 0;  // BFS 阶段（剪枝/补全前）的最远解释位置
-  bool valid = false;   // 缓存是否有效（构建环境受限时为 false）
-  uint32_t dict_checksum = 0;    // prism 内容指纹，防跨词典/重部署误用
+  string input;                // 缓存图对应的完整输入串
+  size_t farthest = 0;         // BFS 阶段（剪枝/补全前）的最远解释位置
+  bool valid = false;          // 缓存是否有效（构建环境受限时为 false）
+  uint32_t dict_checksum = 0;  // prism 内容指纹，防跨词典/重部署误用
   uint32_t schema_checksum = 0;
   string delimiters;
   bool enable_completion = false;

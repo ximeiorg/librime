@@ -708,8 +708,9 @@ bool Table::QueryMulti(const SyllableGraph& syll_graph,
       if (collect_here) {
         TableAccessor accessor(query.Access(-1));
         if (!accessor.exhausted()) {
-          (*result)[static_cast<int>(item.origin)][static_cast<int>(current_pos)]
-              .push_back(accessor);
+          (*result)[static_cast<int>(item.origin)]
+                   [static_cast<int>(current_pos)]
+                       .push_back(accessor);
         }
       }
       continue;
