@@ -73,6 +73,14 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
                    const string& new_entry_prefix);
   bool UpdateTickCount(TickCount increment);
 
+  /** 诊断计数：DFS 查询的前缀探测/扫描量（只测不控，取完即清零）。 */
+  struct LookupStats {
+    size_t lookups = 0;  // Lookup() 调用次数
+    size_t probes = 0;   // 前缀试探（db 跳转）次数
+    size_t visited = 0;  // 扫描过的库记录数
+    size_t entries = 0;  // 物化成候选的条目数
+  };
+  static LookupStats TakeLookupStats();
   bool NewTransaction();
   bool RevertRecentTransaction();
   bool CommitPendingTransaction();
@@ -91,6 +99,8 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   bool Initialize();
   bool FetchTickCount();
   bool TranslateCodeToString(const Code& code, string* result);
+  /** 建/复用 userdb 键值的内存镜像（失败返回 false，调用方回退 leveldb 游标）。 */
+  bool EnsureKeyIndex();
   void DfsLookup(const SyllableGraph& syll_graph,
                  size_t current_pos,
                  const string& current_prefix,
@@ -105,6 +115,11 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   hash_map<SyllableId, string> rev_syllabary_;
   TickCount tick_ = 0;
   time_t transaction_time_ = 0;
+  // userdb 键值的有序内存镜像：T9 每键要做上万次前缀探测，每次都走
+  // leveldb Seek，换成内存二分后降到亚微秒。造词/提交时置脏重建。
+  vector<pair<string, string>> key_index_;
+  bool key_index_valid_ = false;
+  bool key_index_oversized_ = false;  // 库太大，放弃镜像，直接用 leveldb
 };
 
 class UserDictionaryComponent : public UserDictionary::Component {
