@@ -7,15 +7,22 @@
 #ifndef RIME_USER_DICTIONARY_H_
 #define RIME_USER_DICTIONARY_H_
 
+#include <string_view>
 #include <time.h>
+
+#ifndef RIME_USER_DICT_CACHE_ENABLED
+#define RIME_USER_DICT_CACHE_ENABLED 1
+#endif  // RIME_USER_DICT_CACHE_ENABLED
+#include <rime_api.h>
 #include <rime/common.h>
 #include <rime/component.h>
 #include <rime/dict/user_db.h>
 #include <rime/dict/vocabulary.h>
+#include <unordered_map>
 
 namespace rime {
 
-class UserDictEntryIterator : public DictEntryFilterBinder {
+class RIME_DLL UserDictEntryIterator : public DictEntryFilterBinder {
  public:
   UserDictEntryIterator() = default;
 
@@ -48,42 +55,50 @@ struct Ticket;
 
 class UserDictionary : public Class<UserDictionary, const Ticket&> {
  public:
-  UserDictionary(const string& name, an<Db> db);
-  virtual ~UserDictionary();
+  RIME_DLL UserDictionary(const string& name, an<Db> db);
+  RIME_DLL virtual ~UserDictionary();
 
-  void Attach(const an<Table>& table, const an<Prism>& prism);
-  bool Load();
-  bool loaded() const;
-  bool readonly() const;
+  RIME_DLL void Attach(const an<Table>& table, const an<Prism>& prism);
+  RIME_DLL bool Load();
+  RIME_DLL bool loaded() const;
+  RIME_DLL bool readonly() const;
 
-  an<UserDictEntryCollector> Lookup(const SyllableGraph& syllable_graph,
-                                    size_t start_pos,
-                                    size_t depth_limit = 0,
-                                    size_t predict_word_from_depth = 0,
-                                    double initial_credibility = 0.0,
-                                    size_t min_end_pos = 0);
-  size_t LookupWords(UserDictEntryIterator* result,
-                     const string& input,
-                     bool predictive,
-                     size_t limit = 0,
-                     string* resume_key = NULL);
-  bool UpdateEntry(const DictEntry& entry, int commits);
-  bool UpdateEntry(const DictEntry& entry,
-                   int commits,
-                   const string& new_entry_prefix);
-  bool UpdateTickCount(TickCount increment);
+  RIME_DLL an<UserDictEntryCollector> Lookup(
+      const SyllableGraph& syllable_graph,
+      size_t start_pos,
+      size_t depth_limit = 0,
+      size_t predict_word_from_depth = 0,
+      double initial_credibility = 0.0,
+      // 0 = 无下界；否则只收 end >= min_end_pos 的桶（T9 增量合成）
+      size_t min_end_pos = 0);
+  RIME_DLL size_t LookupWords(UserDictEntryIterator* result,
+                              const string& input,
+                              bool predictive,
+                              size_t limit = 0,
+                              string* resume_key = NULL);
+  RIME_DLL bool UpdateEntry(const DictEntry& entry, int commits);
+  RIME_DLL bool UpdateEntry(const DictEntry& entry,
+                            int commits,
+                            const string& new_entry_prefix);
+  RIME_DLL bool UpdateTickCount(TickCount increment);
 
-  /** 诊断计数：DFS 查询的前缀探测/扫描量（只测不控，取完即清零）。 */
+  RIME_DLL bool NewTransaction();
+  RIME_DLL bool RevertRecentTransaction();
+  RIME_DLL bool CommitPendingTransaction();
+
+  // Rebuild the in-memory cache from DB.
+  // Call this after any external DB modification (sync/merge/restore).
+  RIME_DLL bool Reload();
+
+  /** 诊断计数：DFS/缓存查询的探测与物化量（取完即清零）。 */
   struct LookupStats {
-    size_t lookups = 0;  // Lookup() 调用次数
-    size_t probes = 0;   // 前缀试探（db 跳转）次数
-    size_t visited = 0;  // 扫描过的库记录数
-    size_t entries = 0;  // 物化成候选的条目数
+    size_t lookups = 0;
+    size_t probes = 0;
+    size_t visited = 0;
+    size_t entries = 0;
   };
   static LookupStats TakeLookupStats();
-  bool NewTransaction();
-  bool RevertRecentTransaction();
-  bool CommitPendingTransaction();
+
 
   const string& name() const { return name_; }
   TickCount tick() const { return tick_; }
@@ -99,27 +114,78 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   bool Initialize();
   bool FetchTickCount();
   bool TranslateCodeToString(const Code& code, string* result);
-  /** 建/复用 userdb 键值的内存镜像（失败返回 false，调用方回退 leveldb 游标）。 */
-  bool EnsureKeyIndex();
   void DfsLookup(const SyllableGraph& syll_graph,
                  size_t current_pos,
                  const string& current_prefix,
                  DfsState* state);
 
  private:
+  struct CacheEntry {
+    std::string_view
+        code;  // pinyin code like "ni hao"; points into cache_blob_
+    std::string_view text;  // entry text; points into cache_blob_
+    double dee;             // difficulty estimate
+    int commits;
+    TickCount tick;
+  };
+
+  struct PendingUpdate {
+    enum Type { kAdd, kUpdate, kDelete };
+    Type type;
+    string code;
+    string text;
+    double dee;
+    int commits;
+    TickCount tick;
+  };
+
+  struct CacheState {
+    TickCount tick = 0;
+    time_t transaction_time = 0;
+    bool cache_built = false;
+    TickCount cache_built_tick = 0;
+    std::string cache_blob;
+    vector<CacheEntry> cache;
+    std::unordered_map<string, PendingUpdate> pending;
+  };
+
+  static an<CacheState> GetCacheState(const an<Db>& db);
+
   string name_;
   an<Db> db_;
   an<Table> table_;
   an<Prism> prism_;
   hash_map<string, SyllableId> syllabary_;
   hash_map<SyllableId, string> rev_syllabary_;
-  TickCount tick_ = 0;
-  time_t transaction_time_ = 0;
-  // userdb 键值的有序内存镜像：T9 每键要做上万次前缀探测，每次都走
-  // leveldb Seek，换成内存二分后降到亚微秒。造词/提交时置脏重建。
-  vector<pair<string, string>> key_index_;
-  bool key_index_valid_ = false;
-  bool key_index_oversized_ = false;  // 库太大，放弃镜像，直接用 leveldb
+  an<CacheState> cache_state_;
+  TickCount& tick_;
+  time_t& transaction_time_;
+  bool& cache_built_;
+  TickCount& cache_built_tick_;
+  std::string& cache_blob_;
+  vector<CacheEntry>& cache_;
+  std::unordered_map<string, PendingUpdate>& pending_;
+
+  bool BuildCache();
+  void CacheLookup(const SyllableGraph& syll_graph,
+                   size_t current_pos,
+                   const string& current_prefix,
+                   DfsState* state);
+  void RecruitCacheEntry(const CacheEntry& entry,
+                         size_t end_pos,
+                         const Code& code,
+                         TickCount present_tick,
+                         double credibility,
+                         double quality_len,
+                         hash_map<int, DictEntryList>* result);
+  void RecruitPredictiveEntry(const CacheEntry& entry,
+                              size_t end_pos,
+                              size_t matching_code_size,
+                              TickCount present_tick,
+                              double credibility,
+                              double quality_len,
+                              hash_map<int, DictEntryList>* result);
+  bool starts_with(std::string_view s, const string& prefix) const;
 };
 
 class UserDictionaryComponent : public UserDictionary::Component {

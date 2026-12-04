@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <mutex>
 #include <boost/algorithm/string.hpp>
 #include <boost/scope_exit.hpp>
 #include <rime/common.h>
@@ -24,71 +25,15 @@
 
 namespace rime {
 
-namespace {
-
-// DFS 探测计数（诊断用）：按键 -> 用户词库查询的开销归因
+// 查询计数（诊断用）
 thread_local UserDictionary::LookupStats g_lookup_stats;
-
-// userdb 键值的内存镜像游标：语义与 leveldb 游标一致（Jump = 定位到第一个
-// >= key 的记录，GetNextRecord 只在前缀匹配时返回），但定位是内存二分。
-class MemoryDbAccessor : public DbAccessor {
- public:
-  MemoryDbAccessor(const vector<pair<string, string>>* data,
-                   const string& prefix)
-      : DbAccessor(prefix), data_(data) {
-    Reset();
-  }
-
-  bool Reset() override {
-    it_ = std::lower_bound(data_->begin(), data_->end(), prefix_, LessKey());
-    return it_ != data_->end();
-  }
-
-  bool Jump(const string& key) override {
-    it_ = std::lower_bound(data_->begin(), data_->end(), key, LessKey());
-    return it_ != data_->end();
-  }
-
-  bool GetNextRecord(string* key, string* value) override {
-    if (it_ == data_->end() || !key || !value)
-      return false;
-    if (!MatchesPrefix(it_->first))
-      return false;
-    *key = it_->first;
-    *value = it_->second;
-    ++it_;
-    return true;
-  }
-
-  bool exhausted() override {
-    return it_ == data_->end() || !MatchesPrefix(it_->first);
-  }
-
- private:
-  struct LessKey {
-    bool operator()(const pair<string, string>& a, const string& b) const {
-      return a.first < b;
-    }
-    bool operator()(const string& a, const pair<string, string>& b) const {
-      return a < b.first;
-    }
-  };
-
-  const vector<pair<string, string>>* data_;
-  vector<pair<string, string>>::const_iterator it_;
-};
-
-}  // namespace
 
 struct DfsState {
   size_t depth_limit;
   size_t predict_word_from_depth;
   TickCount present_tick;
-  // 0 = no lower bound; otherwise only collect entries ending at or beyond
-  // it (T9 incremental compose). reach[d][pos] = 用不超过 d 个音节从 pos 最远
-  // 能走到哪（按图上真实边算），凡是够不到 min_end_pos 的分支整枝剪掉。
+  // 0 = 无下界；否则只收 end >= min_end_pos 的桶（T9 增量合成）
   size_t min_end_pos = 0;
-  const vector<vector<size_t>>* reach = nullptr;
   Code code;
   vector<double> credibility;
   vector<double> quality_len;
@@ -108,12 +53,12 @@ struct DfsState {
   void RecruitEntry(size_t pos,
                     hash_map<string, SyllableId>* syllabary = nullptr);
   bool NextEntry() {
+    ++g_lookup_stats.visited;
     if (!accessor->GetNextRecord(&key, &value)) {
       key.clear();
       value.clear();
       return false;  // reached the end
     }
-    ++g_lookup_stats.visited;
     return true;
   }
   bool ForwardScan(const string& prefix) {
@@ -140,6 +85,7 @@ void DfsState::RecruitEntry(size_t pos,
       key, value, present_tick, credibility.back(), quality_len.back(),
       syllabary ? &full_code : nullptr);
   if (e) {
+    ++g_lookup_stats.entries;
     if (syllabary) {
       vector<string> syllables =
           strings::split(full_code, " ", strings::SplitBehavior::SkipToken);
@@ -158,7 +104,7 @@ void DfsState::RecruitEntry(size_t pos,
     } else {
       e->code = code;
     }
-    ++g_lookup_stats.entries;
+    DLOG(INFO) << "add entry at pos " << pos;
     query_result[pos].push_back(e);
   }
 }
@@ -215,8 +161,38 @@ bool UserDictEntryIterator::Next() {
 
 // UserDictionary members
 
+an<UserDictionary::CacheState> UserDictionary::GetCacheState(const an<Db>& db) {
+  static std::mutex mutex;
+  static std::unordered_map<Db*, weak<CacheState>> states;
+  std::lock_guard<std::mutex> lock(mutex);
+  for (auto it = states.begin(); it != states.end();) {
+    if (it->second.expired())
+      it = states.erase(it);
+    else
+      ++it;
+  }
+  if (!db)
+    return New<CacheState>();
+  auto& slot = states[db.get()];
+  auto state = slot.lock();
+  if (!state) {
+    state = New<CacheState>();
+    slot = state;
+  }
+  return state;
+}
+
 UserDictionary::UserDictionary(const string& name, an<Db> db)
-    : name_(name), db_(db) {}
+    : name_(name),
+      db_(db),
+      cache_state_(GetCacheState(db)),
+      tick_(cache_state_->tick),
+      transaction_time_(cache_state_->transaction_time),
+      cache_built_(cache_state_->cache_built),
+      cache_built_tick_(cache_state_->cache_built_tick),
+      cache_blob_(cache_state_->cache_blob),
+      cache_(cache_state_->cache),
+      pending_(cache_state_->pending) {}
 
 UserDictionary::~UserDictionary() {
   if (loaded()) {
@@ -242,7 +218,13 @@ bool UserDictionary::Load() {
     }
     return false;
   }
-  return FetchTickCount() || Initialize();
+  if (!(FetchTickCount() || Initialize()))
+    return false;
+#if RIME_USER_DICT_CACHE_ENABLED
+  if (!cache_built_)
+    BuildCache();
+#endif
+  return true;
 }
 
 bool UserDictionary::loaded() const {
@@ -284,8 +266,12 @@ void UserDictionary::DfsLookup(const SyllableGraph& syll_graph,
   if (index == syll_graph.indices.end()) {
     return;
   }
+  DLOG(INFO) << "dfs lookup starts from " << current_pos;
   string prefix;
   for (const auto& spelling : index->second) {
+    DLOG(INFO) << "prefix: '" << current_prefix << "'"
+               << ", syll_id: " << spelling.first
+               << ", num_spellings: " << spelling.second.size();
     state->code.push_back(spelling.first);
     BOOST_SCOPE_EXIT((&state)) {
       state->code.pop_back();
@@ -311,27 +297,17 @@ void UserDictionary::DfsLookup(const SyllableGraph& syll_graph,
         state->quality_len.pop_back();
       }
       BOOST_SCOPE_EXIT_END
-      // 增量合成只要 end >= min_end_pos 的桶：从这条边往下最多还能走
-      // depth_limit - depth 个音节，按图上的真实可达距离算都够不到就剪掉
-      // （否则长输入下 DFS 会派出几万次注定落空的库探测）。
-      if (state->reach) {
-        size_t remaining = state->depth_limit > state->depth()
-                               ? state->depth_limit - state->depth()
-                               : 0;
-        const auto& row = (*state->reach)[remaining];
-        size_t max_end = end_pos < row.size() ? row[end_pos] : end_pos;
-        if (max_end < state->min_end_pos) {
-          continue;
-        }
-      }
+      DLOG(INFO) << "edge: [" << current_pos << ", " << end_pos << ")";
       if (prefix != state->key) {  // 'a b c |d ' > 'a b c \tabracadabra'
+        DLOG(INFO) << "forward scanning for '" << prefix << "'.";
         if (!state->ForwardScan(prefix))  // reached the end of db
           continue;
       }
       while (state->IsExactMatch(prefix)) {  // 'b |e ' vs. 'b e \tBe'
-        if (state->min_end_pos == 0 || end_pos >= state->min_end_pos) {
+        DLOG(INFO) << "match found for '" << prefix << "'.";
+        // 增量合成只要 end >= frontier 的桶，旧桶已在缓存里
+        if (state->min_end_pos == 0 || end_pos >= state->min_end_pos)
           state->RecruitEntry(end_pos);
-        }
         if (!state->NextEntry())  // reached the end of db
           break;
       }
@@ -340,25 +316,24 @@ void UserDictionary::DfsLookup(const SyllableGraph& syll_graph,
         // reached the end of input, predict word if requested
         if (state->predict_word_from_depth != 0 &&
             state->depth() >= state->predict_word_from_depth) {
-            while (state->IsPrefixMatch(prefix)) {
-              if (syllabary_.empty()) {
-                Syllabary syllabary;
-                if (!table_->GetSyllabary(&syllabary)) {
-                  LOG(ERROR) << "failed to get syllabary for user dict: "
-                             << name();
-                  break;
-                }
-                SyllableId syllable_id = 0;
-                for (auto s = syllabary.begin(); s != syllabary.end(); ++s) {
-                  syllabary_[*s] = syllable_id++;
-                }
-              }
-              if (state->min_end_pos == 0 || end_pos >= state->min_end_pos) {
-                state->RecruitEntry(end_pos, &syllabary_);
-              }
-              if (!state->NextEntry())  // reached the end of db
+          while (state->IsPrefixMatch(prefix)) {
+            DLOG(INFO) << "prefix match found for '" << prefix << "'.";
+            if (syllabary_.empty()) {
+              Syllabary syllabary;
+              if (!table_->GetSyllabary(&syllabary)) {
+                LOG(ERROR) << "failed to get syllabary for user dict: "
+                           << name();
                 break;
+              }
+              SyllableId syllable_id = 0;
+              for (auto s = syllabary.begin(); s != syllabary.end(); ++s) {
+                syllabary_[*s] = syllable_id++;
+              }
             }
+            state->RecruitEntry(end_pos, &syllabary_);
+            if (!state->NextEntry())  // reached the end of db
+              break;
+          }
         }
       } else {
         // the caller can limit the number of syllables to look up
@@ -374,10 +349,325 @@ void UserDictionary::DfsLookup(const SyllableGraph& syll_graph,
   }
 }
 
+// Build sorted cache from DB at load time.
+bool UserDictionary::BuildCache() {
+  cache_built_ = false;
+  cache_.clear();
+  cache_blob_.clear();
+  auto accessor = db_->Query("");
+  if (!accessor || (!accessor->Jump(" ") && !accessor->exhausted()))
+    return false;
+  struct CacheEntryRecord {
+    size_t code_off;
+    size_t code_len;
+    size_t text_off;
+    size_t text_len;
+    double dee;
+    int commits;
+    TickCount tick;
+  };
+  vector<CacheEntryRecord> records;
+  string key, value;
+  while (accessor->GetNextRecord(&key, &value)) {
+    size_t tab = key.find('\t');
+    if (tab == string::npos)
+      continue;
+    UserDbValue v;
+    if (!v.Unpack(value))
+      continue;
+    if (v.commits < 0)
+      continue;
+    CacheEntryRecord rec;
+    rec.code_off = cache_blob_.size();
+    rec.code_len = tab;
+    cache_blob_.append(key.data(), tab);
+    rec.text_off = cache_blob_.size();
+    rec.text_len = key.size() - tab - 1;
+    cache_blob_.append(key.data() + tab + 1, key.size() - tab - 1);
+    rec.dee = v.dee;
+    rec.commits = v.commits;
+    rec.tick = v.tick;
+    records.push_back(rec);
+  }
+  // views are only constructed after cache_blob_ is fully built, so they are
+  // not invalidated by any further reallocation.
+  cache_.reserve(records.size());
+  std::string_view blob(cache_blob_);
+  for (const auto& rec : records) {
+    cache_.push_back({blob.substr(rec.code_off, rec.code_len),
+                      blob.substr(rec.text_off, rec.text_len), rec.dee,
+                      rec.commits, rec.tick});
+  }
+  sort(cache_.begin(), cache_.end(),
+       [](const CacheEntry& a, const CacheEntry& b) {
+         if (a.code != b.code)
+           return a.code < b.code;
+         return a.text < b.text;
+       });
+  auto transactional = As<Transactional>(db_);
+  if (!transactional || !transactional->in_transaction())
+    pending_.clear();
+  cache_built_tick_ = tick_;
+  cache_built_ = true;
+  LOG(INFO) << "user dict cache rebuilt: " << cache_.size() << " entries, "
+            << cache_blob_.size() << " bytes";
+  return true;
+}
+
 UserDictionary::LookupStats UserDictionary::TakeLookupStats() {
   LookupStats stats = g_lookup_stats;
   g_lookup_stats = LookupStats();
   return stats;
+}
+
+bool UserDictionary::Reload() {
+  if (!FetchTickCount())
+    return false;
+#if RIME_USER_DICT_CACHE_ENABLED
+  return BuildCache();
+#else
+  return true;
+#endif
+}
+
+bool UserDictionary::starts_with(std::string_view s,
+                                 const string& prefix) const {
+  return s.size() >= prefix.size() &&
+         equal(prefix.begin(), prefix.end(), s.begin());
+}
+
+void UserDictionary::RecruitCacheEntry(const CacheEntry& entry,
+                                       size_t end_pos,
+                                       const Code& code,
+                                       TickCount present_tick,
+                                       double credibility,
+                                       double quality_len,
+                                       hash_map<int, DictEntryList>* result) {
+  ++g_lookup_stats.entries;
+  auto e = New<DictEntry>();
+  e->text = entry.text;
+  e->commit_count = entry.commits;
+  e->code = code;
+  double dee = entry.dee;
+  if (entry.tick < present_tick)
+    dee = algo::formula_d(0, (double)present_tick, dee, (double)entry.tick);
+  double weight = algo::formula_p(0, (double)entry.commits / present_tick,
+                                  (double)present_tick, dee);
+  e->weight = log(weight > 0 ? weight : DBL_EPSILON) + credibility;
+  e->quality_len = quality_len;
+  (*result)[end_pos].push_back(e);
+}
+
+void UserDictionary::RecruitPredictiveEntry(
+    const CacheEntry& entry,
+    size_t end_pos,
+    size_t matching_code_size,
+    TickCount present_tick,
+    double credibility,
+    double quality_len,
+    hash_map<int, DictEntryList>* result) {
+  // Build numeric code from entry's string code
+  vector<string> syllables = strings::split(std::string(entry.code), " ",
+                                            strings::SplitBehavior::SkipToken);
+  Code numeric_code;
+  numeric_code.reserve(syllables.size());
+  for (const auto& s : syllables) {
+    auto found = syllabary_.find(s);
+    if (found == syllabary_.end()) {
+      LOG(ERROR) << "failed to recruit predictive entry '" << entry.text
+                 << "', unrecognized syllable: " << s;
+      return;
+    }
+    numeric_code.push_back(found->second);
+  }
+
+  // Recruit with the numeric code
+  RecruitCacheEntry(entry, end_pos, numeric_code, present_tick, credibility,
+                    quality_len, result);
+  // Set matching_code_size for predictive entries
+  (*result)[end_pos].back()->matching_code_size = matching_code_size;
+}
+
+// CacheLookup replaces DfsLookup when cache is available.
+// Instead of ForwardScan (DB jump) for each prefix, it binary-searches
+// the sorted cache_ array — O(log N) instead of O(DB_I/O) per prefix.
+void UserDictionary::CacheLookup(const SyllableGraph& syll_graph,
+                                 size_t current_pos,
+                                 const string&,
+                                 DfsState* state) {
+  auto index = syll_graph.indices.find(current_pos);
+  if (index == syll_graph.indices.end())
+    return;
+  string prefix;
+  for (const auto& spelling : index->second) {
+    state->code.push_back(spelling.first);
+    if (!TranslateCodeToString(state->code, &prefix)) {
+      state->code.pop_back();
+      continue;
+    }
+    for (size_t i = 0; i < spelling.second.size(); ++i) {
+      auto props = spelling.second[i];
+      if (i > 0 && props->type >= kAbbreviation)
+        continue;
+      size_t end_pos = props->end_pos;
+      state->credibility.push_back(state->credibility.back() +
+                                   props->credibility);
+      state->quality_len.push_back(
+          state->quality_len.back() +
+          (props->type == kNormalSpelling ? 1.0 : 0.0) *
+              (end_pos - current_pos));
+
+      // binary search in cache for prefix
+      auto it = lower_bound(
+          cache_.begin(), cache_.end(), prefix,
+          [](const CacheEntry& e, const string& p) { return e.code < p; });
+
+      // Helper lambda to reduce repeated parameters
+      auto recruit = [&](const CacheEntry& entry) {
+        if (state->min_end_pos != 0 && end_pos < state->min_end_pos)
+          return;  // 增量合成只要 frontier 之后的桶
+        RecruitCacheEntry(entry, end_pos, state->code, state->present_tick,
+                          state->credibility.back(), state->quality_len.back(),
+                          &state->query_result);
+      };
+
+      // collect exact-matching entries (code == prefix)
+      hash_set<std::string_view> seen;
+      if (!pending_.empty()) {
+        // pending_ holds uncommitted writes; check each entry for overrides
+        while (it != cache_.end() && it->code == prefix) {
+          bool overridden = false;
+          auto pit = pending_.find(prefix + '\t' + std::string(it->text));
+          if (pit != pending_.end()) {
+            const auto& p = pit->second;
+            if (p.type == PendingUpdate::kDelete) {
+              overridden = true;
+            } else {
+              // use updated entry from pending
+              recruit({p.code, p.text, p.dee, p.commits, p.tick});
+              seen.insert(p.text);
+              overridden = true;
+            }
+          }
+          if (!overridden) {
+            recruit(*it);
+            seen.insert(it->text);
+          }
+          ++it;
+        }
+      } else {
+        // fast path: no uncommitted writes; cache_ is authoritative
+        while (it != cache_.end() && it->code == prefix) {
+          recruit(*it);
+          ++it;
+        }
+      }
+      // add new entries from pending_ that aren't in cache
+      for (const auto& kv : pending_) {
+        const auto& p = kv.second;
+        if (p.code == prefix &&
+            (p.type == PendingUpdate::kAdd ||
+             p.type == PendingUpdate::kUpdate) &&
+            seen.find(p.text) == seen.end()) {
+          recruit({p.code, p.text, p.dee, p.commits, p.tick});
+        }
+      }
+
+      // recurse if longer codes exist (match or pending)
+      bool has_longer = (it != cache_.end() && starts_with(it->code, prefix));
+      if (!has_longer) {
+        for (const auto& kv : pending_) {
+          const auto& p = kv.second;
+          if (p.code != prefix && starts_with(p.code, prefix)) {
+            has_longer = true;
+            break;
+          }
+        }
+      }
+      auto next_index = syll_graph.indices.find(end_pos);
+      if (has_longer && next_index != syll_graph.indices.end() &&
+          (!state->depth_limit || state->depth() < state->depth_limit)) {
+        CacheLookup(syll_graph, end_pos, prefix, state);
+      }
+      // predict word at end of input
+      if (next_index == syll_graph.indices.end() &&
+          state->predict_word_from_depth != 0 &&
+          state->depth() >= state->predict_word_from_depth) {
+        if (syllabary_.empty()) {
+          Syllabary raw;
+          if (!table_->GetSyllabary(&raw)) {
+            LOG(ERROR) << "failed to get syllabary for user dict: " << name();
+          } else {
+            SyllableId sid = 0;
+            for (auto s = raw.begin(); s != raw.end(); ++s) {
+              syllabary_[*s] = sid++;
+            }
+          }
+        }
+        if (!syllabary_.empty()) {
+          // Helper lambda for predictive entries
+          auto recruit_pred = [&](const CacheEntry& entry) {
+            if (state->min_end_pos != 0 && end_pos < state->min_end_pos)
+              return;
+            RecruitPredictiveEntry(
+                entry, end_pos, state->depth(), state->present_tick,
+                state->credibility.back(), state->quality_len.back(),
+                &state->query_result);
+          };
+
+          // predictive entries from cache (longer codes only)
+          auto pred = lower_bound(
+              cache_.begin(), cache_.end(), prefix,
+              [](const CacheEntry& e, const string& p) { return e.code < p; });
+          while (pred != cache_.end() && pred->code == prefix)
+            ++pred;
+          hash_set<std::string_view> seen_pred;
+          if (!pending_.empty()) {
+            // pending_ holds uncommitted writes; check each entry for overrides
+            while (pred != cache_.end() && starts_with(pred->code, prefix)) {
+              bool overridden = false;
+              auto pit = pending_.find(std::string(pred->code) + '\t' +
+                                       std::string(pred->text));
+              if (pit != pending_.end()) {
+                const auto& p = pit->second;
+                if (p.type == PendingUpdate::kDelete) {
+                  overridden = true;
+                } else {
+                  recruit_pred({p.code, p.text, p.dee, p.commits, p.tick});
+                  seen_pred.insert(p.text);
+                  overridden = true;
+                }
+              }
+              if (!overridden) {
+                recruit_pred(*pred);
+                seen_pred.insert(pred->text);
+              }
+              ++pred;
+            }
+          } else {
+            // fast path: no uncommitted writes; cache_ is authoritative
+            while (pred != cache_.end() && starts_with(pred->code, prefix)) {
+              recruit_pred(*pred);
+              ++pred;
+            }
+          }
+          // predictive entries from pending_ not yet in cache
+          for (const auto& kv : pending_) {
+            const auto& p = kv.second;
+            if (p.code != prefix && starts_with(p.code, prefix) &&
+                seen_pred.find(p.text) == seen_pred.end() &&
+                p.type != PendingUpdate::kDelete) {
+              recruit_pred({p.code, p.text, p.dee, p.commits, p.tick});
+            }
+          }
+        }
+      }
+
+      state->credibility.pop_back();
+      state->quality_len.pop_back();
+    }
+    state->code.pop_back();
+  }
 }
 
 static an<UserDictEntryCollector> collect(
@@ -401,45 +691,32 @@ an<UserDictEntryCollector> UserDictionary::Lookup(
     return nullptr;
   DfsState state;
   state.depth_limit = depth_limit;
-  ++g_lookup_stats.lookups;
   state.predict_word_from_depth = predict_word_from_depth;
   state.min_end_pos = min_end_pos;
-  vector<vector<size_t>> reach;
-  if (min_end_pos != 0 && depth_limit != 0) {
-    const size_t n = syll_graph.interpreted_length + 1;
-    reach.assign(depth_limit + 1, vector<size_t>(n, 0));
-    for (size_t p = 0; p < n; ++p)
-      reach[0][p] = p;
-    for (size_t d = 1; d <= depth_limit; ++d) {
-      reach[d] = reach[d - 1];
-      for (const auto& x : syll_graph.edges) {
-        if (x.first >= n)
-          continue;
-        for (const auto& y : x.second) {
-          if (y.first >= n)
-            continue;
-          size_t cand = (std::max)(y.first, reach[d - 1][y.first]);
-          if (cand > reach[d][x.first])
-            reach[d][x.first] = cand;
-        }
-      }
-    }
-    state.reach = &reach;
-  }
+  ++g_lookup_stats.lookups;
   FetchTickCount();
   state.present_tick = tick_ + 1;
   state.credibility.push_back(initial_credibility);
   state.quality_len.push_back(0.0);
-  // 键值内存镜像命中时用内存游标，否则回退 leveldb（空库/建索引失败）
-  if (EnsureKeyIndex()) {
-    state.accessor = New<MemoryDbAccessor>(&key_index_, "");
-  } else {
-    state.accessor = db_->Query("");
-  }
-  if (state.accessor)
-    state.accessor->Jump(" ");  // skip metadata
   string prefix;
+#if RIME_USER_DICT_CACHE_ENABLED
+  // Refresh when another UserDictionary instance changed the shared DB.
+  if (!cache_built_ || cache_built_tick_ != tick_) {
+    BuildCache();
+  }
+  if (cache_built_) {
+    CacheLookup(syll_graph, start_pos, prefix, &state);
+  } else {
+    // CacheLookup does not need the DB accessor; only DfsLookup scans the DB.
+    state.accessor = db_->Query("");
+    state.accessor->Jump(" ");  // skip metadata
+    DfsLookup(syll_graph, start_pos, prefix, &state);
+  }
+#else
+  state.accessor = db_->Query("");
+  state.accessor->Jump(" ");  // skip metadata
   DfsLookup(syll_graph, start_pos, prefix, &state);
+#endif
   if (state.query_result.empty())
     return nullptr;
   // sort each group of homophones by weight
@@ -534,27 +811,52 @@ bool UserDictionary::UpdateEntry(const DictEntry& entry, int commits) {
 bool UserDictionary::UpdateEntry(const DictEntry& entry,
                                  int commits,
                                  const string& new_entry_prefix) {
-  key_index_valid_ = false;  // 词库内容变了，内存镜像下次查询重建
-  key_index_.clear();
   string code_str(entry.custom_code);
-  if (code_str.empty() && !TranslateCodeToString(entry.code, &code_str))
-    return false;
+  if (code_str.empty()) {
+    if (!TranslateCodeToString(entry.code, &code_str))
+      return false;
+  } else if (code_str.back() != ' ') {
+    code_str += ' ';
+  }
   string key(code_str + '\t' + entry.text);
+#if RIME_USER_DICT_CACHE_ENABLED
+  string code_key(code_str);
+#endif
   string value;
   UserDbValue v;
-  if (db_->Fetch(key, &value)) {
+  TickCount previous_tick = tick_;
+  bool existed = db_->Fetch(key, &value);
+#if RIME_USER_DICT_CACHE_ENABLED
+  auto pending = pending_.find(key);
+  if (pending != pending_.end()) {
+    const auto& p = pending->second;
+    v.dee = p.dee;
+    v.commits = p.commits;
+    v.tick = p.tick;
+    existed = true;
+  } else
+#endif
+      if (existed) {
     v.Unpack(value);
+  }
+  if (existed) {
     if (v.tick > tick_) {
       v.tick = tick_;  // fix abnormal timestamp
     }
   } else if (!new_entry_prefix.empty()) {
     key.insert(0, new_entry_prefix);
+#if RIME_USER_DICT_CACHE_ENABLED
+    code_key = key.substr(0, key.find('\t'));
+#endif
   }
+  // Every update changes the stored value, including dee-only updates.
+  bool advance_tick = true;
+  if (advance_tick)
+    ++tick_;
   if (commits > 0) {
     if (v.commits < 0)
       v.commits = -v.commits;  // revive a deleted item
     v.commits += commits;
-    UpdateTickCount(1);
     v.dee = algo::formula_d(commits, (double)tick_, v.dee, (double)v.tick);
   } else if (commits == 0) {
     const double k = 0.1;
@@ -564,58 +866,71 @@ bool UserDictionary::UpdateEntry(const DictEntry& entry,
     v.dee = algo::formula_d(0.0, (double)tick_, v.dee, (double)v.tick);
   }
   v.tick = tick_;
-  return db_->Update(key, v.Pack());
+  if (!db_->Update(key, v.Pack())) {
+    tick_ = previous_tick;
+    return false;
+  }
+  if (advance_tick && !db_->MetaUpdate("/tick", std::to_string(tick_))) {
+    tick_ = previous_tick;
+    cache_built_ = false;
+    return false;
+  }
+
+#if RIME_USER_DICT_CACHE_ENABLED
+  // track change in pending_ for cache consistency
+  PendingUpdate pu;
+  pu.code = code_key;
+  pu.text = entry.text;
+  pu.dee = v.dee;
+  pu.commits = v.commits;
+  pu.tick = v.tick;
+  if (v.commits < 0) {
+    pu.type = PendingUpdate::kDelete;
+  } else if (!existed) {
+    pu.type = PendingUpdate::kAdd;
+  } else {
+    pu.type = PendingUpdate::kUpdate;
+  }
+  // replace any existing pending update for the same key
+  auto it = pending_.find(pu.code + '\t' + pu.text);
+  if (it != pending_.end()) {
+    it->second = pu;
+  } else {
+    pending_[pu.code + '\t' + pu.text] = pu;
+  }
+  // periodically rebuild cache if pending_ grows too large
+  auto transactional = As<Transactional>(db_);
+  if (pending_.size() > 1000 &&
+      (!transactional || !transactional->in_transaction()))
+    BuildCache();
+  else if (cache_built_)
+    cache_built_tick_ = tick_;
+#endif
+  return true;
 }
 
 bool UserDictionary::UpdateTickCount(TickCount increment) {
-  tick_ += increment;
   try {
-    return db_->MetaUpdate("/tick", std::to_string(tick_));
+    TickCount next_tick = tick_ + increment;
+    if (!db_->MetaUpdate("/tick", std::to_string(next_tick)))
+      return false;
+    tick_ = next_tick;
+    if (cache_built_)
+      cache_built_tick_ = tick_;
+    return true;
   } catch (...) {
     return false;
   }
 }
 
 bool UserDictionary::Initialize() {
-  key_index_valid_ = false;
-  key_index_.clear();
   return db_->MetaUpdate("/tick", "0");
 }
 
-bool UserDictionary::EnsureKeyIndex() {
-  if (key_index_valid_)
-    return true;
-  if (key_index_oversized_)
-    return false;
-  // 每条键值约 150 字节（含 string 开销），5 万条约 7.5MB，超过就不再镜像：
-  // 超大词库宁可慢，也不该把内存吃掉。
-  static const size_t kMaxKeyIndexEntries = 50000;
-  key_index_.clear();
-  auto accessor = db_->Query("");
-  if (!accessor)
-    return false;
-  accessor->Jump(" ");  // 跳过元数据记录
-  string key;
-  string value;
-  while (accessor->GetNextRecord(&key, &value)) {
-    key_index_.emplace_back(key, value);
-    if (key_index_.size() > kMaxKeyIndexEntries) {
-      key_index_.clear();
-      key_index_oversized_ = true;
-      LOG(INFO) << "user dict '" << name_ << "' is too large to cache.";
-      return false;
-    }
-  }
-  if (key_index_.empty())
-    return false;  // 空库不置有效：之后造词了还能重建
-  key_index_valid_ = true;
-  // leveldb 本身按字节序返回，直接就是有序的
-  LOG(INFO) << "user dict '" << name_ << "': cached " << key_index_.size()
-            << " entries in memory.";
-  return true;
-}
-
 bool UserDictionary::FetchTickCount() {
+  auto transactional = As<Transactional>(db_);
+  if (transactional && transactional->in_transaction())
+    return true;
   string value;
   try {
     // an earlier version mistakenly wrote tick count into an empty key
@@ -644,20 +959,27 @@ bool UserDictionary::RevertRecentTransaction() {
     return false;
   if (time(NULL) - transaction_time_ > 3 /*seconds*/)
     return false;
-  return db->AbortTransaction();
+  if (!db->AbortTransaction())
+    return false;
+  // DB was rolled back; pending_ and cache_ are now inconsistent
+  pending_.clear();
+#if RIME_USER_DICT_CACHE_ENABLED
+  cache_built_ = false;
+#endif
+  FetchTickCount();
+  return true;
 }
 
 bool UserDictionary::CommitPendingTransaction() {
   auto db = As<Transactional>(db_);
   if (db && db->in_transaction()) {
-    bool ok = db->CommitTransaction();
-    // 事务里的写入提交后才对 Query() 可见，镜像必须重建，否则新造的词
-    // 要等到下一次 UpdateEntry 才重新出现在候选里。
-    if (ok) {
-      key_index_valid_ = false;
-      key_index_.clear();
+    bool committed = db->CommitTransaction();
+    if (!committed && !db->in_transaction()) {
+      pending_.clear();
+      cache_built_ = false;
+      FetchTickCount();
     }
-    return ok;
+    return committed;
   }
   return false;
 }
@@ -718,6 +1040,11 @@ an<DictEntry> UserDictionary::CreateDictEntry(const string& key,
   if (full_code) {
     *full_code = key.substr(0, separator_pos);
   }
+  DLOG(INFO) << "text = '" << e->text << "', code_len = " << e->code.size()
+             << ", weight = " << e->weight
+             << ", quality_len = " << e->quality_len
+             << ", commit_count = " << e->commit_count
+             << ", present_tick = " << present_tick;
   return e;
 }
 
