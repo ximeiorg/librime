@@ -517,6 +517,11 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
                             predict_word ? kNumSyllablesToPredictWord : 0);
     }
   }
+  {
+    auto stats = UserDictionary::TakeLookupStats();
+    T9_INC_LOG("userdict-pos0: lookups=%zu probes=%zu visited=%zu entries=%zu",
+               stats.lookups, stats.probes, stats.visited, stats.entries);
+  }
   if (!phrase_ && !user_phrase_)
     return false;
 
@@ -969,25 +974,50 @@ void ScriptTranslation::EnrollIncrementalBuckets(
   auto* inc = translator_->incremental_state();
   if (user_dict) {
     T9IncTimer t("stage-inc-userdict");
-    size_t max_span = 0;
-    for (const auto& x : syllable_graph.edges) {
-      for (const auto& y : x.second) {
-        if (y.first > x.first && y.first - x.first > max_span)
-          max_span = y.first - x.first;
+    const size_t min_end_pos = old_interpreted + 1;
+    // 图上可达距离：reach[d][pos] = 用不超过 d 个音节从 pos 最远能到哪。
+    // 够不到 min_end_pos 的起点这一键不可能产出新桶（旧桶已在 inc->graph
+    // 里），整起点跳过，不再为它建游标、跑 DFS。
+    const size_t n = syllable_graph.interpreted_length + 1;
+    const size_t kDepth = kMaxSyllablesForUserPhraseQuery;
+    vector<vector<size_t>> reach(kDepth + 1, vector<size_t>(n, 0));
+    for (size_t p = 0; p < n; ++p)
+      reach[0][p] = p;
+    for (size_t d = 1; d <= kDepth; ++d) {
+      reach[d] = reach[d - 1];
+      for (const auto& x : syllable_graph.edges) {
+        if (x.first >= n)
+          continue;
+        for (const auto& y : x.second) {
+          if (y.first >= n)
+            continue;
+          size_t cand = (std::max)(y.first, reach[d - 1][y.first]);
+          if (cand > reach[d][x.first])
+            reach[d][x.first] = cand;
+        }
       }
     }
-    const size_t kReach =
-        max_span * kMaxSyllablesForUserPhraseQuery;
-    const size_t min_start =
-        old_interpreted > kReach ? old_interpreted - kReach : 0;
+    size_t queried = 0;
+    size_t skipped = 0;
     for (const auto& x : syllable_graph.edges) {
-      if (min_start != 0 && x.first < min_start)
+      size_t max_end = x.first < n ? reach[kDepth][x.first] : x.first;
+      if (max_end < min_end_pos) {
+        ++skipped;
         continue;
+      }
+      ++queried;
       EnrollEntries(inc->graph[x.first],
                     user_dict->Lookup(syllable_graph, x.first,
                                       kMaxSyllablesForUserPhraseQuery, 0,
-                                      0.0, old_interpreted + 1));
+                                      0.0, min_end_pos));
     }
+    T9_INC_LOG("userdict-starts: queried=%zu skipped=%zu", queried, skipped);
+  }
+  {
+    auto stats = UserDictionary::TakeLookupStats();
+    T9_INC_LOG(
+        "userdict-inc: lookups=%zu probes=%zu visited=%zu entries=%zu",
+        stats.lookups, stats.probes, stats.visited, stats.entries);
   }
   {
     T9IncTimer t("stage-inc-dict-lookupall");
