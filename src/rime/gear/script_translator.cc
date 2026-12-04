@@ -7,8 +7,12 @@
 // 2011-07-10 GONG Chen <chen.sst@gmail.com>
 //
 #include <algorithm>
+#include <chrono>
 #include <stack>
 #include <cmath>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #include <boost/algorithm/string/join.hpp>
 #include <boost/range/adaptor/reversed.hpp>
 #include <rime/common.h>
@@ -33,10 +37,8 @@
 
 namespace rime {
 
-// 增量命中/回退诊断日志直出 logcat（glog 未桥接 android log）
+// 增量命中/回退诊断日志直出 logcat
 #if defined(__ANDROID__)
-#include <android/log.h>
-#include <chrono>
 #define T9_INC_LOG(fmt, ...)                                         \
   __android_log_print(ANDROID_LOG_INFO, "RimePerf", "[T9Inc] " fmt,   \
                       ##__VA_ARGS__)

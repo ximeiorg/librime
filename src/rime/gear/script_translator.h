@@ -82,6 +82,7 @@ class ScriptTranslator : public Translator,
   bool always_show_comments() const { return always_show_comments_; }
   bool enable_word_completion() const { return enable_word_completion_; }
   int max_word_length() const { return max_word_length_; }
+  Projection* canonicalizer() const { return canonicalizer_.get(); }
   int core_word_length() const;
 
  protected:
@@ -93,6 +94,7 @@ class ScriptTranslator : public Translator,
   bool enable_correction_ = false;
   bool enable_word_completion_ = false;
   bool incremental_enabled_ = true;
+  the<Projection> canonicalizer_;
   the<Corrector> corrector_;
   the<Poet> poet_;
   the<ScriptIncrementalState> incremental_;
