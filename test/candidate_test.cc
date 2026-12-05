@@ -68,13 +68,13 @@ TEST_F(CandidateGenuineTest, GenuineProtocolAfterUniquifier) {
   EXPECT_EQ(phrase, Candidate::GetGenuineCandidate(unique));
 }
 
-TEST_F(CandidateGenuineTest, ShadowSemanticsUnchangedForOtherSchemas) {
-  // 既有语义回归锚点：多层 Shadow 只解一层（与历史行为一致），
-  // 保证其他输入方案下解包结果不变。
+TEST_F(CandidateGenuineTest, NestedShadowUnwrappedRecursively) {
+  // 多层 Shadow 逐层解到真身（#1275/#1276）：简化/过滤叠加多道 Shadow 时，
+  // 删词等调用方必须拿到最底层候选。
   auto phrase = New<SimpleCandidate>("phrase", 0, 2, "测试");
   auto inner = New<ShadowCandidate>(phrase, "a");
   auto outer = New<ShadowCandidate>(inner, "b");
-  EXPECT_EQ(inner, Candidate::GetGenuineCandidate(outer));
+  EXPECT_EQ(phrase, Candidate::GetGenuineCandidate(outer));
 }
 
 TEST_F(CandidateGenuineTest, NullCandidateToleratedLikeLegacy) {
